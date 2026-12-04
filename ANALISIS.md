@@ -320,3 +320,53 @@ bar: with 2-4 breakouts, one missed top pick (typically a declining
 young launch or a flat late riser, both only weakly identifiable)
 drops the score to ~0.47, and no variant tested improved quiet-week
 top-pick precision out of sample.
+
+## 8. Second recorded-session rebuild (addendum)
+
+The previous build could not be sealed (its recording hung), so the
+entry was rebuilt again in a new recorded session, from this
+analysis, the kit brief and the practice data, without reading the
+previous program. My own EDA re-confirmed the load-bearing facts
+again: median established-game slope separates the kinds (viral
++0.023..+0.026, normal ~0.000, quiet -0.013..-0.000, nothing
+-0.025..-0.026), every spike-shaped game at age >= 8 failed to break
+out (0/240), no old game has a zero daily count, and staying power
+separates breakouts (median +1.44 vs -0.02).
+
+A faithful reimplementation of the variant-D design reproduced the
+section-7 scores almost exactly (in-sample mean 0.779; only p04
+differed, 0.684 vs 0.699). Tuning then split two ways:
+
+| tuning procedure | in-sample mean | nested LOSO mean | quiet | normal | viral | min |
+|---|---|---|---|---|---|---|
+| aggressive (large steps, any gain accepted) | 0.784 | 0.737 | 0.542 | 0.571 | 0.844 | 0.296 |
+| **regularized (small steps, gain > 0.002, shipped)** | **0.782** | **0.771** | **0.585** | **0.661** | **0.863** | **0.469** |
+
+The aggressive search raised the in-sample mean by moving the
+late-riser drift coefficient (15.2 -> 40.2), the young-game sigma
+(0.106 -> 0.356) and the young slope floor, but nested CV exposed
+the overfit: tuned without p02 it scored 0.296 there, below the 0.4
+bar, and without p06 it scored 0.531 against an in-sample 0.771.
+The regularized search (objective = mean score - 0.1 * game-level
+log-loss, single small steps, moves accepted only above a 0.002
+margin) moved exactly one constant from the design - the young
+slope-floor staying-power coefficient, 0.0168 -> 0.0208 - kept the
+p06 gain (0.735 -> 0.771 in sample) without the p04 loss, and
+reached nested LOSO 0.771, above the previous build's 0.769. A
+medium-regularization probe tied the nested score (0.771, identical
+fold scores) with a higher in-sample mean (0.785); the
+stronger-regularized parameters ship because their fold-level gains
+are the same with fewer moved constants, the same lesson variant C
+taught in section 7. Failure analysis of the remaining misses
+confirms the ceiling: p01's missed breakout is a declining age-3
+launch (slope -0.19/day, ranked 30th), p04's is a flat late riser
+at level 67/day (ranked 67th), and two of p06's breakouts have
+negative staying power - the weakly identifiable cases the rules
+warn about.
+
+Final verification (official checker): ex1 1.0000; p01 0.4693,
+p02 0.4693, p03 0.7654, p04 0.6844, p05 0.6367, p06 0.7709,
+p07 0.7479, p08 0.9364, p09 0.9052, p10-p12 1.0000 — 100/100 dev
+points, byte-identical on repeated runs, ~0.1 s CPU per snapshot,
+degenerate inputs (empty games list, all-zero daily series, BOM)
+yield an empty list. `main.py` is 10,719 bytes.

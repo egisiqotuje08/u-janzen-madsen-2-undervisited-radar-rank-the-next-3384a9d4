@@ -54,6 +54,9 @@ EXP_NORMAL = 5.59
 EXP_VIRAL = 13.97
 
 W = [1.0 / math.log2(i + 2) for i in range(10)]  # rank weights 1/log2(i+1)
+WP = [0.0]  # prefix sums of W: WP[n] = sum of the first n rank weights
+for _w in W:
+    WP.append(WP[-1] + _w)
 
 
 def clean(daily):
@@ -198,7 +201,7 @@ def pick_count(cp, kp):
             for total_t in tr:
                 for pr, gain, hits in pats:
                     tt = max(total_t, hits)
-                    den = sum(W[:max(k, min(tt, 10))])
+                    den = WP[max(k, min(tt, 10))]
                     sc = gain / den if den > 0 else 0.0
                     sub += pr * 2.0 * ((sc >= 0.2) + (sc >= 0.4) + (sc >= 0.6))
             ev += pk * sub / len(list(tr))

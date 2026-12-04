@@ -45,9 +45,9 @@ derivation, EDA numbers and model comparisons are in
 | p01 | quiet | 0.4693 | 0.4 | pass | 3 |
 | p02 | quiet | 0.4693 | 0.4 | pass | 3 |
 | p03 | quiet | 0.7654 | 0.4 | pass | 3 |
-| p04 | normal | 0.6992 | 0.4 | pass | 5 |
+| p04 | normal | 0.6844 | 0.4 | pass | 5 |
 | p05 | quiet | 0.6367 | 0.4 | pass | 4 |
-| p06 | normal | 0.7349 | 0.4 | pass | 6 |
+| p06 | normal | 0.7709 | 0.4 | pass | 6 |
 | p07 | viral | 0.7479 | 0.4 | pass | 10 |
 | p08 | viral | 0.9364 | 0.4 | pass | 10 |
 | p09 | viral | 0.9052 | 0.4 | pass | 10 |
@@ -56,10 +56,15 @@ derivation, EDA numbers and model comparisons are in
 | p12 | nothing | 1.0000 | 0.4 | pass | 0 |
 
 Dev total: **100/100 points**. Nested leave-one-snapshot-out
-cross-validation (parameters re-tuned on 11 snapshots, scored on the
-held-out one) gives mean score 0.769 (quiet 0.585, normal 0.679, viral
-0.844, nothing 1.000; minimum held-out score 0.469, so every practice
-snapshot passes its 0.4 bar out of sample).
+cross-validation (parameters re-tuned on 11 snapshots with a
+regularized coordinate search, scored on the held-out one) gives mean
+score 0.771 (quiet 0.585, normal 0.661, viral 0.863, nothing 1.000;
+minimum held-out score 0.469, so every practice snapshot passes its
+0.4 bar out of sample). This entry was rebuilt in a recorded session
+from ANALISIS.md and the kit brief; see section 8 of ANALISIS.md for
+the rebuild record, including the aggressive-tuning variant that was
+rejected because its nested score (0.737, minimum 0.296) showed it
+overfit the practice snapshots.
 
 ## How to run
 
