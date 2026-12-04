@@ -17,13 +17,15 @@ under 25,000 visits most likely to pass 100,000 visits within 30 days.
    decaying exponentially toward the platform drift; the decay time
    constant scales with the game's staying power (favorites share +
    session length). Games aged <= 5 days blend their noisy slope with a
-   staying-power prior. The projected total becomes a breakout
-   probability, with a small late-riser mixture term for flat
+   staying-power prior, floored near that prior so a fading launch is
+   not extrapolated downward. The projected total becomes a breakout
+   probability through a probit calibration whose sigma widens for
+   young games, with a small late-riser mixture term for flat
    high-staying-power games.
 3. **Week-kind detection.** The median trend slope of established games
    (>= 25,000 visits) identifies quiet / normal / viral / nothing weeks;
-   probabilities are renormalized to that kind's expected breakout
-   count.
+   probabilities are conditioned on that kind by a logit shift so they
+   sum to its expected breakout count.
 4. **Pick-count policy.** The list length (0–10) maximizes exact
    expected hidden points under the scoring formula — 6 points at bars
    0.2/0.4/0.6 on breakout weeks, 5 points for an empty list on
@@ -53,9 +55,11 @@ derivation, EDA numbers and model comparisons are in
 | p11 | nothing | 1.0000 | 0.4 | pass | 0 |
 | p12 | nothing | 1.0000 | 0.4 | pass | 0 |
 
-Dev total: **100/100 points**. Leave-one-snapshot-out cross-validation
-mean score 0.780 (quiet 0.585, normal 0.717, viral 0.863, nothing
-1.000); nested re-tuning gives 0.766.
+Dev total: **100/100 points**. Nested leave-one-snapshot-out
+cross-validation (parameters re-tuned on 11 snapshots, scored on the
+held-out one) gives mean score 0.769 (quiet 0.585, normal 0.679, viral
+0.844, nothing 1.000; minimum held-out score 0.469, so every practice
+snapshot passes its 0.4 bar out of sample).
 
 ## How to run
 
@@ -72,8 +76,7 @@ python3 main.py <input.in> <output.out>
 ```
 
 Python 3.13, standard library only, deterministic (identical bytes on
-repeated runs), ~0.2 s per snapshot including interpreter start (cap is
-2 s). Degenerate inputs (no eligible games, all-zero daily series)
+repeated runs), ~0.1 s of CPU per snapshot (cap is 2 s). Degenerate inputs (no eligible games, all-zero daily series)
 yield an empty list instead of a crash, and the program never emits
 ineligible, duplicate or more than 10 ids.
 

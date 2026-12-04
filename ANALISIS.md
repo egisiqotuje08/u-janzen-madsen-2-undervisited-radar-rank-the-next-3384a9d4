@@ -258,3 +258,65 @@ compete for the last slots. Nothing-weeks are the most reliable part
   the 2 s cap. Memory trivial.
 - Degenerate inputs (no eligible games, all-zero daily series, missing
   `/input`) produce an empty list rather than a crash.
+
+## 7. Recorded-session rebuild (addendum)
+
+The shipped `main.py` was rebuilt independently in a recorded session
+from this analysis, the kit brief and the practice data, without reading
+the previous program. My own EDA re-confirmed the load-bearing facts:
+median established-game slope separates the kinds (viral +0.026,
+normal +0.001..+0.003, quiet -0.012..0.000, nothing -0.024), every
+game with a >3x day jump at age >= 8 failed to break out (0/240), and
+staying power separates breakouts (median +1.44 vs -0.02).
+
+A faithful reimplementation of the design above reproduced all 12
+practice scores exactly (mean 0.780). I then compared three variants
+under nested leave-one-snapshot-out CV (re-tune on 11 snapshots, score
+the held-out one; tuning objective = mean score - 0.05 * game-level
+log-loss, which breaks the score's plateaus):
+
+| variant | in-sample mean | nested LOSO mean | quiet LOSO | min LOSO |
+|---|---|---|---|---|
+| A: design above (logit calibration) | 0.780 | ~0.766 (prior build) | 0.585 | 0.469 |
+| B: + probit calibration, recent-level blend | 0.786 | — | 0.585 | — |
+| C: B + aggressive young-game retuning | 0.793 | ~0.758 | 0.565 | 0.387 |
+| **D: regularized probit + young slope floor (shipped)** | **0.780** | **0.769** | **0.585** | **0.469** |
+
+Variant C's in-sample gain (quiet 0.621, p01 0.613) did not survive
+nested CV: tuned without p01 it scored 0.387 there, below the 0.4 bar,
+and its expected hidden points (from LOSO bar-pass rates) were lower
+than D's (~91 vs ~94 of 100). D keeps C's structural ideas at
+regularized strength and is the shipped model. Differences from the
+design in sections 3-4:
+
+- **Logit-shift conditioning** instead of multiplicative
+  renormalization: candidate probabilities are shifted in logit space
+  so they sum to the kind's expected breakout count. Multiplicative
+  scaling crushes top candidates when mid-tier raw probabilities sum
+  too high (it emptied the p03 list); the logit shift preserves
+  top-candidate confidence while fixing the base rate.
+- **Probit calibration** `P = Phi((log(total/100k) - 0.487)/sigma)`
+  with sigma 0.668 plus 0.106 for games aged <= 5, replacing the logit
+  form; the wider young-game sigma demotes noisy launch projections
+  relative to established growers.
+- **Young slope floor**: for age <= 5 the effective slope is floored
+  at `drift + 0.0168*stay - 0.0187`, so a launch that fades over its
+  first days (a pattern that can still break out) is not extrapolated
+  downward. The young level floor is 0.655 * mean nonzero daily.
+- Tuned constants moved modestly (slope shrink 2.86, session
+  coefficient 0.164, tau stay-scaling 0.651, late-riser drift
+  coefficient 15.2, nothing threshold -0.0180, expected counts
+  quiet 2.58 / normal 5.59 / viral 13.97). Recent-slope blending,
+  age-scaled tau, launch-peak prior and stay shrinkage by visits were
+  tested and not kept (no nested-CV gain).
+
+Final verification (official checker): ex1 1.0000; p01 0.4693,
+p02 0.4693, p03 0.7654, p04 0.6992, p05 0.6367, p06 0.7349,
+p07 0.7479, p08 0.9364, p09 0.9052, p10-p12 1.0000 — 100/100 dev
+points, byte-identical on repeated runs, ~0.1 s CPU per snapshot.
+Nested LOSO by kind: quiet 0.585, normal 0.679, viral 0.844,
+nothing 1.000. The weakest dimension remains quiet weeks at the 0.6
+bar: with 2-4 breakouts, one missed top pick (typically a declining
+young launch or a flat late riser, both only weakly identifiable)
+drops the score to ~0.47, and no variant tested improved quiet-week
+top-pick precision out of sample.

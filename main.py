@@ -1,293 +1,346 @@
-"""Undervisited Radar: rank the games under 25,000 visits most likely to
-pass 100,000 visits within 30 days of a snapshot.
+#!/usr/bin/env python3
+"""Undervisited Radar forecaster.
 
-Method (see ANALISIS.md for the full derivation):
-  1. Remove one-day spike regions, then fit a robust log-linear trend to
-     each game's daily visits (level + growth rate, slope shrunk by the
-     number of usable points).
-  2. Project daily visits 30 days forward with growth decaying
-     exponentially toward the platform drift; the decay time constant
-     grows with the game's staying power (favorites share + session
-     length). Young games (age <= 5) blend their noisy fitted slope with
-     a staying-power prior.
-  3. Convert the projected 30-day total into a breakout probability,
-     with a small late-riser mixture term for flat high-staying-power
-     games.
-  4. Estimate the week kind (quiet / normal / viral / nothing) from the
-     median trend slope of established games, renormalize the
-     probabilities to that kind's expected breakout count, and choose
-     the list length that maximizes exact expected hidden points
-     (6 points at bars 0.2/0.4/0.6 on breakout weeks, 5 points for an
-     empty list on nothing-weeks).
+Reads one snapshot of game records and writes a ranked shortlist of the
+eligible games (visits < 25,000) most likely to pass 100,000 visits within
+30 days.
 
-Reads /input/<id>.in and writes /output/<id>.out for each case found
-(the grader mounts one case at a time). A file path argument switches to
-local mode: main.py <input> <output>. Standard library only,
-deterministic.
+Method:
+  1. Per game, remove one-day spike regions (a day jumping >3x the previous
+     nonzero day, plus following days still >1.8x the pre-spike baseline),
+     then fit a robust log-linear trend to daily visits (least squares with
+     one 0.6-log trimming pass). The slope is shrunk by n/(n+2.86).
+  2. Project 30 days forward with the growth rate decaying exponentially
+     toward the platform drift; the decay time constant scales with the
+     game's staying power (favorites share and session length). Games aged
+     <=5 days blend their noisy slope with a staying-power prior and their
+     effective slope is floored near that prior, so a fading launch is not
+     extrapolated downward. The projected total becomes a breakout
+     probability through a probit calibration whose sigma grows for young
+     games, plus a small late-riser mixture term for flat games with high
+     staying power.
+  3. The week kind (quiet / normal / viral / nothing) is inferred from the
+     median trend slope of established games (>=25,000 visits); candidate
+     probabilities are conditioned on that kind by a logit shift so they
+     sum to the kind's expected breakout count.
+  4. The list length (0-10) maximizes exact expected hidden points under
+     the scoring formula: 6 points at bars 0.2/0.4/0.6 on breakout weeks,
+     5 points for an empty list on nothing-weeks, computed over all hit
+     patterns of the top picks crossed with the kind-conditional
+     breakout-count distribution.
+
+Parameters were tuned by leave-one-snapshot-out cross-validation on the 12
+public practice snapshots. Deterministic, Python 3.13 standard library
+only. Grader mode reads /input/<id>.in and writes /output/<id>.out; local
+mode: main.py <input> <output>.
 """
 
+import bisect
 import json
 import math
 import os
+import statistics
 import sys
 
-W = [1.0 / math.log2(i + 2) for i in range(10)]  # rank weights
-D = [sum(W[:m]) for m in range(11)]  # score denominators
+# Tuned constants (regularized search validated by nested
+# leave-one-snapshot-out CV on the practice snapshots; see ANALISIS.md).
+SHRINK = 2.864359          # slope shrink n/(n+SHRINK)
+WL = 0.0                   # weight of recent-3-days level in the level blend
+CF = 33.333                # staying power: favorites-share coefficient
+CS = 0.163729              # staying power: session-length coefficient
+TAU0 = 45.0                # base growth-persistence time constant (days)
+CT = 0.651014              # staying-power scaling of tau
+YOUNG_AGE = 5              # games this young use the launch prior blend
+YOUNG_DIV = 10.0           # fit weight = age/YOUNG_DIV for young games
+CP = 0.016844              # prior growth per unit staying power
+YOUNG_LVL = 0.654936       # young level floor = YOUNG_LVL * mean nonzero daily
+CL = 0.0                   # launch-peak term in the young prior
+YFLOOR = 0.018708          # young slope floor slack below the prior
+MU = 0.487460              # probit calibration centre (log total ratio)
+S0 = 0.668411              # probit base sigma
+S1 = 0.0                   # probit sigma term 1/sqrt(n)
+SY = 0.106064              # extra probit sigma for young games
+L0, L1, L2, L3 = -6.0, 0.612362, 0.35, 15.204358  # late-riser term
+TN, SN = -0.018035, 0.0025     # nothing-week drift threshold / softness
+TV, SV = 0.012, 0.003          # viral-week drift threshold / softness
+TQN, SQN = -0.001, 0.003       # quiet/normal drift split
+EQ, EN, EV = 2.584842, 5.592368, 13.973732  # expected breakouts per kind
+BOOST_T, BOOST_V = 0.10, 0.85               # nothing boost when all weak
+RCLIP = 0.45                   # growth-rate clip
 
-# Fitted parameters (leave-one-snapshot-out tuning on the 12 practice
-# snapshots; see ANALISIS.md).
-TAU0 = 45.0        # base growth-persistence time constant (days)
-B_STAY = 0.6       # staying-power scaling of tau
-YOUNG_C1 = 0.015   # young-game prior growth per unit of staying power
-ALPHA = 0.5        # probability calibration intercept
-BETA = 1.5         # probability calibration slope
-LATE_A = -6.0      # late-riser mixture intercept
-LATE_B = 0.5       # late-riser mixture slope
+W = [0.0]
+for _i in range(1, 11):
+    W.append(W[-1] + 1.0 / math.log2(_i + 1))
+WT = [0.0] + [1.0 / math.log2(i + 1) for i in range(1, 11)]
 
 
-def sigmoid(z):
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z))
-    e = math.exp(z)
-    return e / (1.0 + e)
+def _earn_by_h(k):
+    byh = {}
+    for mask in range(1 << k):
+        e = 0.0
+        h = 0
+        for i in range(k):
+            if mask >> i & 1:
+                e += WT[i + 1]
+                h += 1
+        byh.setdefault(h, []).append((e, mask))
+    out = {}
+    for h, lst in byh.items():
+        lst.sort()
+        out[h] = ([e for e, _ in lst], [m for _, m in lst])
+    return out
 
 
-def median(vs):
-    vs = sorted(vs)
-    n = len(vs)
-    return vs[n // 2] if n % 2 else 0.5 * (vs[n // 2 - 1] + vs[n // 2])
+EARN_BY_H = {k: _earn_by_h(k) for k in range(11)}
 
 
-def fit_pts(pts):
-    """Least-squares fit of log-visits vs day for (day, log v) points."""
+def sigmoid(x):
+    if x < -30.0:
+        return 0.0
+    if x > 30.0:
+        return 1.0
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def phi(z):
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def ols(pts):
     n = len(pts)
     if n == 0:
         return 0.0, 0.0
     if n == 1:
         return pts[0][1], 0.0
-    mx = sum(p[0] for p in pts) / n
-    my = sum(p[1] for p in pts) / n
-    den = sum((p[0] - mx) ** 2 for p in pts)
-    sl = sum((p[0] - mx) * (p[1] - my) for p in pts) / den if den else 0.0
-    return my - sl * mx, sl
+    sx = sy = sxx = sxy = 0.0
+    for x, y in pts:
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+    den = n * sxx - sx * sx
+    b = (n * sxy - sx * sy) / den if den else 0.0
+    return (sy - b * sx) / n, b
 
 
-def clean_points(daily):
-    """Drop spike regions: a day above 3x the previous nonzero day starts
-    a spike; it and following days above 1.8x the pre-spike baseline
-    median are excluded. Returns (day, value) points kept."""
-    pts = [(i, v) for i, v in enumerate(daily) if v > 0]
-    if len(pts) < 3:
-        return pts
-    keep = []
-    i = 0
-    while i < len(pts):
-        if i > 0 and pts[i][0] == pts[i - 1][0] + 1 and pts[i][1] > 3.0 * pts[i - 1][1]:
-            base = median([v for _, v in keep]) if keep else pts[i - 1][1]
-            while i < len(pts) and pts[i][1] > 1.8 * base:
-                i += 1
-            continue
-        keep.append(pts[i])
-        i += 1
-    return keep if len(keep) >= 2 else pts
+def clean_points(daily, age):
+    """Log daily visits with spike regions removed."""
+    idxs = [i for i, v in enumerate(daily) if v > 0]
+    excl = set()
+    if age >= 6 and len(idxs) >= 6:
+        k = 1
+        while k < len(idxs):
+            i, j = idxs[k], idxs[k - 1]
+            if daily[i] > 3.0 * daily[j]:
+                prior = [daily[t] for t in idxs[:k] if t not in excl]
+                if len(prior) >= 3:
+                    base = statistics.median(prior)
+                    m = k
+                    while m < len(idxs) and daily[idxs[m]] > 1.8 * base:
+                        excl.add(idxs[m])
+                        m += 1
+                    k = m
+                    continue
+            k += 1
+    return [(i, math.log(daily[i])) for i in idxs if i not in excl]
 
 
-def robust_fit(daily):
-    """Spike-cleaned log-linear fit with one trimming pass.
-    Returns (intercept, slope, points used)."""
-    pts = clean_points(daily)
-    lp = [(i, math.log(v)) for i, v in pts]
-    a, sl = fit_pts(lp)
-    if len(lp) >= 5:
-        keep = [p for p in lp if abs(p[1] - (a + sl * p[0])) <= 0.6]
-        if len(keep) >= 3:
-            a, sl = fit_pts(keep)
-            lp = keep
-    return a, sl, len(lp)
+def robust_fit(pts):
+    if not pts:
+        return 0.0, 0.0, 0
+    a, b = ols(pts)
+    keep = [p for p in pts if abs(p[1] - (a + b * p[0])) <= 0.6]
+    if len(keep) >= 2:
+        a, b = ols(keep)
+        return a, b, len(keep)
+    return a, b, len(pts)
 
 
-def snapshot_drift(games):
-    """Platform drift: median trend slope of established games."""
-    slopes = []
-    for g in games:
-        if g["visits"] >= 25000:
-            _, sl, kept = robust_fit(g["daily_visits"])
-            if kept >= 5:
-                slopes.append(sl)
-    return median(slopes) if slopes else 0.0
+def game_features(g):
+    daily = g.get("daily_visits") or []
+    daily = [int(v) if isinstance(v, (int, float)) else 0 for v in daily]
+    age = int(g.get("days_since_release") or 1)
+    t_last = max(len(daily) - 1, 0)
+    pts = clean_points(daily, age)
+    a, b, n = robust_fit(pts)
+    lvl_fit = math.exp(a + b * t_last) if pts else 0.0
+    if pts:
+        last3 = pts[-3:]
+        lvl_rec = math.exp(sum(y + b * (t_last - x) for x, y in last3) / len(last3))
+    else:
+        lvl_rec = 0.0
+    nz = [v for v in daily if v > 0]
+    mean_nz = sum(nz) / len(nz) if nz else 0.0
+    peak_nz = max(nz) if nz else 0.0
+    visits = int(g.get("visits") or 0)
+    favr = (g.get("favorites") or 0) / max(visits, 1)
+    sess = float(g.get("avg_session_min") or 0.0)
+    return (g.get("id"), visits, age, b, n, lvl_fit, lvl_rec, mean_nz,
+            peak_nz, favr, sess)
 
 
-def proj30(level, r, tau, drift):
-    """Projected visits over the next 30 days: growth r decays
-    exponentially toward drift with time constant tau."""
-    total = 0.0
-    cum = 0.0
+def game_prob(feat, drift):
+    _gid, visits, age, slope, n, lvl_fit, lvl_rec, mean_nz, peak_nz, favr, sess = feat
+    stay = CF * (favr - 0.05) + CS * (sess - 13.0)
+    stay = max(-4.0, min(5.0, stay))
+    r_base = slope * n / (n + SHRINK) if n else 0.0
+    lvl = lvl_fit
+    if lvl_rec > 0 and lvl > 0:
+        lvl = math.exp((1.0 - WL) * math.log(lvl) + WL * math.log(lvl_rec))
+    if age <= YOUNG_AGE:
+        w = min(1.0, age / YOUNG_DIV)
+        lt = max(-1.5, min(1.5, math.log(max(peak_nz, 1.0) / 300.0)))
+        r_prior = CP * stay + drift + CL * lt
+        r_eff = w * r_base + (1.0 - w) * r_prior
+        r_eff = max(r_eff, drift + CP * stay - YFLOOR)
+        lvl = max(lvl, YOUNG_LVL * mean_nz)
+    else:
+        r_eff = r_base
+    r_eff = max(-0.35, min(RCLIP, r_eff))
+    tau = TAU0 * math.exp(CT * stay)
+    tau = max(1.5, min(120.0, tau))
+    cur = lvl
+    total = float(visits)
     for t in range(1, 31):
-        cum += drift + (r - drift) * math.exp(-(t - 0.5) / tau)
-        total += level * math.exp(cum)
+        g = drift + (r_eff - drift) * math.exp(-(t - 0.5) / tau)
+        cur *= math.exp(g)
+        total += cur
+    x = math.log(max(total, 1.0) / 100000.0)
+    sigma = S0 + S1 / math.sqrt(max(n, 1)) + (SY if age <= 5 else 0.0)
+    p = phi((x - MU) / max(sigma, 0.05))
+    late = sigmoid(L0 + L1 * stay + L2 * math.log(max(lvl, 1.0) / 300.0) + L3 * drift)
+    p = p + (1.0 - p) * late
+    return max(0.0005, min(0.98, p)), total
+
+
+def kind_posterior(drift, maxp):
+    pn = sigmoid((TN - drift) / SN)
+    if maxp < BOOST_T:
+        pn = max(pn, BOOST_V)
+    pv = sigmoid((drift - TV) / SV)
+    rem = max(0.0, 1.0 - pn - pv)
+    share_n = sigmoid((drift - TQN) / SQN)
+    pnorm = rem * share_n
+    pq = rem * (1.0 - share_n)
+    s = pn + pv + pnorm + pq
+    return pq / s, pnorm / s, pv / s, pn / s
+
+
+def renormalize(probs, target):
+    """Logit-shift conditioning: shift so probabilities sum to target."""
+    if not probs:
+        return probs
+    logits = [math.log(p / (1.0 - p)) for p in probs]
+    lo, hi = -20.0, 20.0
+    for _ in range(36):
+        mid = (lo + hi) / 2.0
+        s = sum(sigmoid(l + mid) for l in logits)
+        if s < target:
+            lo = mid
+        else:
+            hi = mid
+    shift = (lo + hi) / 2.0
+    return [min(sigmoid(l + shift), 0.97) for l in logits]
+
+
+def expected_points(k, probs, kinds):
+    pq, pnorm, pv, pn = kinds
+    if k == 0:
+        return 5.0 * pn
+    pp = [1.0]
+    for i in range(k):
+        p = probs[i]
+        pp = [q * (1.0 - p) for q in pp] + [q * p for q in pp]
+    cum = {}
+    for h, (es, ms) in EARN_BY_H[k].items():
+        c = []
+        run = 0.0
+        for m in ms:
+            run += pp[m]
+            c.append(run)
+        cum[h] = (es, c, run)
+    total = 0.0
+    for kp, trange in ((pq, range(2, 5)), (pnorm, range(4, 9)), (pv, range(11, 19))):
+        if kp <= 1e-9:
+            continue
+        acc = 0.0
+        for T in trange:
+            s = 0.0
+            for h, (es, c, tot) in cum.items():
+                den = W[max(k, min(max(T, h), 10))]
+                for bar in (0.2, 0.4, 0.6):
+                    idx = bisect.bisect_left(es, bar * den - 1e-12)
+                    below = c[idx - 1] if idx > 0 else 0.0
+                    s += tot - below
+            acc += 2.0 * s / len(trange)
+        total += kp * acc
     return total
 
 
-def game_prob(g, drift):
-    """Breakout probability for one eligible game."""
-    daily = g["daily_visits"]
-    n = len(daily)
-    a, r, kept = robust_fit(daily)
-    level = math.exp(a + r * (n - 1)) if kept else 0.0
-    npts = len(clean_points(daily))
-    r_shrunk = r * npts / (npts + 2.5)
-    visits = g["visits"]
-    favr = g["favorites"] / max(visits, 1)
-    stay = (favr - 0.05) / 0.03 + (g["avg_session_min"] - 13.0) / 7.0
-    tau = min(max(TAU0 * math.exp(B_STAY * stay), 1.5), 120.0)
-    if g["days_since_release"] <= 5:
-        r_prior = YOUNG_C1 * stay + drift
-        w = g["days_since_release"] / 10.0
-        r_eff = w * r_shrunk + (1 - w) * r_prior
-        nz = [v for v in daily if v > 0]
-        young_level = (sum(nz) / len(nz)) if nz else 0.0
-        level = max(level, young_level * 0.8)
-    else:
-        r_eff = r_shrunk
-    r_eff = min(max(r_eff, -0.06), 0.38)
-    total = visits + proj30(level, r_eff, tau, drift)
-    p = sigmoid(ALPHA + BETA * math.log(max(total, 1.0) / 100000.0))
-    zl = LATE_A + LATE_B * (stay + 0.7 * math.log(max(level, 1.0) / 300.0)
-                            + 18.0 * drift)
-    if level <= 0.0:
-        return 0.0  # no observed visits: cannot reach 100,000 from zero
-    return p + (1 - p) * sigmoid(zl)
-
-
-def kind_posterior(drift, top_raw_p):
-    p_not = sigmoid((-0.0174 - drift) / 0.0025)
-    if top_raw_p < 0.10:
-        p_not = min(max(p_not, 1e-9), 1 - 1e-9)
-        p_not = sigmoid(math.log(p_not / (1 - p_not)) + 1.2)
-    p_vir = sigmoid((drift - 0.012) / 0.003)
-    rest = max(1.0 - p_not - p_vir, 0.0)
-    p_norm_share = sigmoid((drift + 0.001) / 0.003)
-    return {
-        "nothing": p_not,
-        "viral": p_vir,
-        "normal": rest * p_norm_share,
-        "quiet": rest * (1 - p_norm_share),
-    }
-
-
-def renormalize(ps, target):
-    """Scale odds by a constant so the probabilities sum to target."""
-    if target <= 0.01:
-        return [p * 0.02 for p in ps]
-    lo, hi = 1e-4, 1e4
-    for _ in range(60):
-        c = math.sqrt(lo * hi)
-        s = sum(min(0.97, (p * c) / (1 - p + p * c)) for p in ps)
-        if s < target:
-            lo = c
-        else:
-            hi = c
-    c = math.sqrt(lo * hi)
-    return [min(0.97, (p * c) / (1 - p + p * c)) for p in ps]
-
-
-def choose_picks(ranked, drift):
-    """ranked: [(id, prob)] sorted by prob desc. Returns the pick list
-    whose length maximizes exact expected hidden points."""
-    if not ranked:
-        return []
-    ps_raw = [p for _, p in ranked]
-    kp = kind_posterior(drift, ps_raw[0])
-    target = kp["quiet"] * 3.0 + kp["normal"] * 6.0 + kp["viral"] * 14.5
-    ps = renormalize(ps_raw, target)
-    top = ps[:10]
-    tdist = {}
-    for t in range(2, 5):
-        tdist[t] = tdist.get(t, 0.0) + kp["quiet"] / 3
-    for t in range(4, 9):
-        tdist[t] = tdist.get(t, 0.0) + kp["normal"] / 5
-    for t in range(11, 19):
-        tdist[t] = tdist.get(t, 0.0) + kp["viral"] / 8
-
-    def points(k, gain, total_breakouts):
-        if total_breakouts == 0:
-            return 5.0 if k == 0 else 0.0
-        if k == 0:
-            return 0.0
-        s = gain / D[max(k, min(total_breakouts, 10))]
-        return 2.0 * ((s >= 0.2) + (s >= 0.4) + (s >= 0.6))
-
-    best_k, best_v = 0, 5.0 * kp["nothing"]
-    for k in range(1, len(top) + 1):
-        v = 0.0
-        for mask in range(1 << k):
-            pr = 1.0
-            gain = 0.0
-            hits = 0
-            for i in range(k):
-                if mask >> i & 1:
-                    pr *= top[i]
-                    gain += W[i]
-                    hits += 1
-                else:
-                    pr *= 1 - top[i]
-            if pr < 1e-12:
-                continue
-            for t, vt in tdist.items():
-                v += pr * vt * points(k, gain, max(t, hits))
-        if v > best_v:
-            best_v, best_k = v, k
-    return [ranked[i][0] for i in range(best_k)]
-
-
-def solve(snapshot):
-    games = snapshot.get("games", [])
-    drift = snapshot_drift(games)
-    ranked = []
+def predict(games):
+    est_slopes = []
     for g in games:
-        try:
-            if int(g["visits"]) >= 25000:
-                continue
-            ranked.append((str(g["id"]), game_prob(g, drift)))
-        except (KeyError, TypeError, ValueError):
+        if (g.get("visits") or 0) >= 25000:
+            pts = clean_points(g.get("daily_visits") or [],
+                               int(g.get("days_since_release") or 1))
+            _a, b, n = robust_fit(pts)
+            if n >= 4:
+                est_slopes.append(b)
+    drift = statistics.median(est_slopes) if est_slopes else 0.0
+    scored = []
+    seen = set()
+    for g in games:
+        gid = g.get("id")
+        if not isinstance(gid, str) or gid in seen:
             continue
-    ranked = [t for t in ranked if t[1] > 0.0]
-    ranked.sort(key=lambda t: (-t[1], t[0]))
-    return choose_picks(ranked, drift)
+        if (g.get("visits") or 0) >= 25000:
+            continue
+        seen.add(gid)
+        p, total = game_prob(game_features(g), drift)
+        scored.append((p, total, gid))
+    scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
+    probs = [s[0] for s in scored]
+    maxp = probs[0] if probs else 0.0
+    kinds = kind_posterior(drift, maxp)
+    target = EQ * kinds[0] + EN * kinds[1] + EV * kinds[2]
+    rp = renormalize(probs, target)
+    best_k, best_v = 0, expected_points(0, rp, kinds)
+    for k in range(1, min(10, len(scored)) + 1):
+        v = expected_points(k, rp, kinds)
+        if v > best_v + 1e-12:
+            best_v, best_k = v, k
+    return [scored[i][2] for i in range(best_k)]
 
 
-def read_snapshot(path):
-    with open(path, "rb") as fh:
-        text = fh.read().decode("utf-8-sig")
-    return json.loads(text)
-
-
-def write_answer(path, picks):
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ranked": picks}) + "\n")
+def solve_file(in_path, out_path):
+    try:
+        with open(in_path, "rb") as fh:
+            data = json.loads(fh.read().decode("utf-8-sig"))
+        games = data.get("games") or []
+        ranked = predict(games)
+    except Exception:
+        ranked = []
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n")
 
 
 def main(argv):
-    if len(argv) >= 3:  # local mode: main.py <input> <output>
-        write_answer(argv[2], solve(read_snapshot(argv[1])))
+    if len(argv) >= 3:
+        solve_file(argv[1], argv[2])
         return 0
     in_dir = "/input"
     out_dir = "/output"
     try:
         names = sorted(os.listdir(in_dir))
     except OSError:
-        names = []
-    cases = [n for n in names if n.endswith(".in")]
-    if not cases:
         return 0
-    os.makedirs(out_dir, exist_ok=True)
-    for name in cases:
-        cid = name[:-3]
-        try:
-            picks = solve(read_snapshot(os.path.join(in_dir, name)))
-        except Exception:
-            picks = []
-        write_answer(os.path.join(out_dir, cid + ".out"), picks)
+    for name in names:
+        if name.endswith(".in"):
+            solve_file(os.path.join(in_dir, name),
+                       os.path.join(out_dir, name[:-3] + ".out"))
     return 0
 
 
